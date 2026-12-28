@@ -53,6 +53,7 @@ pkg_check_modules(liblz4 REQUIRED IMPORTED_TARGET liblz4)
 pkg_check_modules(libzstd REQUIRED IMPORTED_TARGET libzstd)
 
 # BoringSSL (provides crypto and ssl targets)
+set(BUILD_TESTING OFF CACHE BOOL "Disable vendored tests" FORCE)
 add_subdirectory("${VENDOR_DIR}/boringssl" "${CMAKE_CURRENT_BINARY_DIR}/boringssl" EXCLUDE_FROM_ALL)
 
 # Bundled libusb
