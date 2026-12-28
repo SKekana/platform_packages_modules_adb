@@ -22,6 +22,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 #include <android-base/macros.h>
 
@@ -198,15 +199,11 @@ void put_apacket(apacket* p);
 #define ADB_DBC_CLASS 0xDC
 #define ADB_DBC_SUBCLASS 0x2
 
-bool connect_emulator(int port);
-int connect_emulator_arbitrary_ports(int console_port, int adb_port, std::string* error);
-
 extern const char* adb_device_banner;
 
 #define CHUNK_SIZE (64 * 1024)
 
-// Argument delimeter for adb abb command.
-#define ABB_ARG_DELIMETER ('\0')
+#define ABB_ARG_DELIMITER ('\0')
 
 #if !ADB_HOST
 #define USB_FFS_ADB_PATH "/dev/usb-ffs/adb/"
@@ -236,6 +233,16 @@ void send_ready(unsigned local, unsigned remote, atransport* t, uint32_t ack_byt
 
 void parse_banner(const std::string&, atransport* t);
 
+// Retrieve sockets (tcp/vsock/localfilesystem/localabstract) adbd should listen on and return a
+// list of addresses. The format of the addresses is:
+// - tcp:<port> (listens on all interfaces)
+// - tcp:<host>:<port> (listens on a specific host/IP)
+// - vsock:<port> (listens on any CID)
+// - vsock:<cid>:<port> (listens on a specific CID)
+// - localabstract:<name>
+// - localfilesystem:<path>
+std::vector<std::string> read_listen_addrs(bool is_usb);
+
 #if ADB_HOST
 // On startup, the adb server needs to wait until all of the connected devices are ready.
 // To do this, we need to know when the scan has identified all of the potential new transports, and
@@ -254,6 +261,8 @@ void adb_wait_for_device_initialization();
 // When ssh-forwarding to a remote adb server, kill-server is almost never what you actually want,
 // and unfortunately, many other tools issue it. This adds a knob to reject kill-servers.
 void adb_set_reject_kill_server(bool reject);
+
+bool is_usb_enabled();
 #endif
 
 void usb_init();

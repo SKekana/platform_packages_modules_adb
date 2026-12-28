@@ -42,6 +42,7 @@ cc_defaults {
         windows: {
             compile_multilib: "first",
             enabled: true,
+            host_ldlibs: ["-ldbghelp"],
         },
     },
     export_include_dirs: ["include"],
@@ -179,6 +180,15 @@ cc_library {
         // ABI-stable.
         "libadb_crypto",
         "libadb_protos",
+    ],
+}
+
+// For adb-jni tests to mock pairing_server.
+cc_library_headers {
+    name: "libadb_pairing_server_headers",
+    export_include_dirs: ["include"],
+    visibility: [
+        "//frameworks/base/services:__subpackages__",
     ],
 }
 

@@ -23,6 +23,7 @@
 #include <memory>
 
 #include <openssl/rsa.h>
+#include <openssl/stack.h>
 
 /* AUTH packets first argument */
 /* Request */
@@ -46,6 +47,9 @@ void send_auth_response(const char* token, size_t token_size, atransport* t);
 int adb_tls_set_certificate(SSL* ssl);
 void adb_auth_tls_handshake(atransport* t);
 
+// Return the location where the host stores its keys
+std::string adb_auth_get_userkey_path();
+
 #else // !ADB_HOST
 
 extern bool auth_required;
@@ -53,6 +57,20 @@ extern bool socket_access_allowed;
 
 void adbd_auth_init();
 void adbd_auth_verified(atransport *t);
+
+// Using a forward declaration instead of including adbd_auth.pb.h directly to
+// avoid build breakages in downstream modules (like minadbd) that do not have
+// the generated protobuf headers consistently available in their include paths.
+namespace adb {
+namespace proto {
+class AdbdToFrameworkMessage;
+}
+}  // namespace adb
+
+// Sends a message from adbd to the Android framework.
+// Assigns a unique ID to the packet, serializes it, and passes it to adbd_auth.
+// Returns the assigned ID on success, or 0 on failure.
+uint64_t send_message_to_framework(adb::proto::AdbdToFrameworkMessage& packet);
 
 void adbd_cloexec_auth_socket();
 bool adbd_auth_verify(const char* token, size_t token_size, const std::string& sig,

@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-#define TRACE_TAG SERVICES
-
 #include "sysdeps.h"
 
 #include <errno.h>
@@ -30,16 +28,24 @@
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 #include <cutils/sockets.h>
+#include "android-base/file.h"
 
 #include "adb.h"
 #include "adb_io.h"
 #include "adb_unique_fd.h"
 #include "adb_utils.h"
-#include "adb_wifi.h"
+#if ADB_HOST
+#include "client/adb_wifi.h"
+#endif
 #include "services.h"
 #include "socket_spec.h"
 #include "sysdeps.h"
 #include "transport.h"
+
+#if ADB_HOST
+#include "client/host_services.h"
+#include "client/mdns_tracker.h"
+#endif
 
 namespace {
 
@@ -57,7 +63,7 @@ unique_fd create_service_thread(const char* service_name, std::function<void(uni
         printf("cannot create service socket pair\n");
         return unique_fd();
     }
-    D("socketpair: (%d,%d)", s[0], s[1]);
+    DLOG(SERVICES) << android::base::StringPrintf("socketpair: (%d,%d)", s[0], s[1]);
 
 #if !ADB_HOST
     if (strcmp(service_name, "sync") == 0) {
@@ -70,7 +76,7 @@ unique_fd create_service_thread(const char* service_name, std::function<void(uni
 
     std::thread(service_bootstrap_func, service_name, func, unique_fd(s[1])).detach();
 
-    D("service thread started, %d:%d", s[0], s[1]);
+    DLOG(SERVICES) << android::base::StringPrintf("service thread started, %d:%d", s[0], s[1]);
     return unique_fd(s[0]);
 }
 
@@ -135,6 +141,8 @@ void connect_emulator(const std::string& port_spec, std::string* response) {
 }
 
 static void connect_service(unique_fd fd, std::string host) {
+    CHECK_NOT_LOOPER_THREAD();
+
     std::string response;
     if (!strncmp(host.c_str(), "emu:", 4)) {
         connect_emulator(host.c_str() + 4, &response);
@@ -149,6 +157,7 @@ static void connect_service(unique_fd fd, std::string host) {
 static void pair_service(unique_fd fd, std::string host, std::string password) {
     std::string response;
     adb_wifi_pair_device(host, password, response);
+    DLOG(MDNS) << "Pairing response: '" << response << "'";
     if (android::base::StartsWith(response, "Successful")) {
         SendProtocolString(fd.get(), response);
     } else {
@@ -247,6 +256,13 @@ static void wait_service(unique_fd fd, std::string serial, TransportId transport
 #endif
 
 #if ADB_HOST
+
+static void list_mdns_known_hosts(const unique_fd& fd) {
+    std::string response;
+    android::base::ReadFileToString(GetKnownWifiHostsFile().KeyStorePath(), &response);
+    SendProtocolString(fd.get(), response);
+}
+
 asocket* host_service_to_socket(std::string_view name, std::string_view serial,
                                 TransportId transport_id) {
     if (name == "track-devices") {
@@ -277,6 +293,12 @@ asocket* host_service_to_socket(std::string_view name, std::string_view serial,
         std::string host(divider + 1);
         unique_fd fd = create_service_thread(
                 "pair", std::bind(pair_service, std::placeholders::_1, host, password));
+        return create_local_socket(std::move(fd));
+    } else if (android::base::ConsumePrefix(&name, HostServices::kTrackMdnsServices)) {
+        return create_mdns_tracker();
+    } else if (android::base::ConsumePrefix(&name, HostServices::kListMdnsKnownHosts)) {
+        unique_fd fd = create_service_thread(
+                "list-mdns-known-hosts", std::bind(list_mdns_known_hosts, std::placeholders::_1));
         return create_local_socket(std::move(fd));
     }
     return nullptr;

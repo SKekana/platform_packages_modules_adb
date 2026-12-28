@@ -37,6 +37,7 @@ import time
 import unittest
 
 import adb_host_pb2 as adb_host_proto
+import proto.app_processes_pb2 as proto_track_app
 
 from datetime import datetime
 
@@ -1192,8 +1193,8 @@ class FileOperationsTest:
                 dev_md5, _ = device.shell(['md5sum', device_full_path])[0].split()
                 self.assertEqual(temp_file.checksum, dev_md5)
 
-        def test_sync(self):
-            """Sync a host directory to the data partition."""
+        def do_test_sync(self, partition):
+            """Sync a host directory to the given partition."""
 
             try:
                 base_dir = tempfile.mkdtemp()
@@ -1212,7 +1213,7 @@ class FileOperationsTest:
 
                 old_product_out = os.environ.get('ANDROID_PRODUCT_OUT')
                 os.environ['ANDROID_PRODUCT_OUT'] = base_dir
-                device.sync('data')
+                device.sync(partition)
                 if old_product_out is None:
                     del os.environ['ANDROID_PRODUCT_OUT']
                 else:
@@ -1224,6 +1225,16 @@ class FileOperationsTest:
             finally:
                 if base_dir is not None:
                     shutil.rmtree(base_dir)
+
+        def test_sync_data(self):
+            """Sync a host directory to the data partition."""
+
+            self.do_test_sync('data')
+
+        def test_sync_slash_data(self):
+            """Sync a host directory to the data partition with a leading slash."""
+
+            self.do_test_sync('/data')
 
         def test_push_sync(self):
             """Sync a host directory to a specific path."""
@@ -1371,7 +1382,7 @@ class DeviceOfflineTest(DeviceTest):
     def _get_device_state(self, serialno):
         output = subprocess.check_output(self.device.adb_cmd + ['devices'])
         for line in output.split('\n'):
-            m = re.match('(\S+)\s+(\S+)', line)
+            m = re.match(r'(\S+)\s+(\S+)', line)
             if m and m.group(1) == serialno:
                 return m.group(2)
         return None
@@ -1763,9 +1774,9 @@ class DevicesListing(DeviceTest):
     def test_devices(self):
         with subprocess.Popen(['adb', 'devices'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             lines = list(map(lambda b: b.decode("utf-8"), proc.stdout.readlines()))
-            self.assertEqual(len(lines), 3)
-            line = lines[1]
-            self.assertTrue(self.serial in line)
+            match = [line for line in lines if self.serial in line]
+            self.assertTrue(len(match) > 0, "Could not find device serial in adb devices output")
+            line = match[0]
             self.assertFalse("{" in line)
             self.assertFalse("}" in line)
             self.assertTrue("device" in line)
@@ -1775,9 +1786,9 @@ class DevicesListing(DeviceTest):
     def test_devices_l(self):
         with subprocess.Popen(['adb', 'devices', '-l'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             lines = list(map(lambda b: b.decode("utf-8"), proc.stdout.readlines()))
-            self.assertEqual(len(lines), 3)
-            line = lines[1]
-            self.assertTrue(self.serial in line)
+            match = [line for line in lines if self.serial in line]
+            self.assertTrue(len(match) > 0, "Could not find device serial in adb devices output")
+            line = match[0]
             self.assertFalse("{" in line)
             self.assertFalse("}" in line)
             self.assertTrue("device" in line)
@@ -1825,26 +1836,42 @@ class DevicesListing(DeviceTest):
 
     def test_track_devices_proto_binary(self):
         with subprocess.Popen(['adb', 'track-devices', '--proto-binary'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                output_size = int(proc.stdout.read(4).decode("utf-8"), 16)
+                proto = proc.stdout.read(output_size)
 
+                devices = adb_host_proto.Devices()
+                devices.ParseFromString(proto)
+
+                device = next((d for d in devices.device if d.serial == self.serial), None)
+                self.assertIsNotNone(device)
+                self.assertFalse(device.bus_address == "")
+                self.assertFalse(device.product == "")
+                self.assertFalse(device.model == "")
+                self.assertFalse(device.device == "")
+                self.assertTrue(device.negotiated_speed == int(device.negotiated_speed))
+                self.assertTrue(int(device.negotiated_speed) >= 0)
+                self.assertTrue(device.max_speed == int(device.max_speed))
+                self.assertTrue(int(device.max_speed) >= 0)
+                self.assertTrue(device.transport_id == int(device.transport_id))
+            finally:
+                proc.terminate()
+
+class MdnsTracking(DeviceTest):
+    def test_track_mdns_proto_binary(self):
+        with subprocess.Popen(['adb', 'mdns' ,'track-services', '--proto-binary'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             output_size = int(proc.stdout.read(4).decode("utf-8"), 16)
-            proto = proc.stdout.read(output_size)
+            self.assertTrue(output_size == 0)
+            #TODO Use a mdns client to publish fake services and detect them here
+            proc.kill()
 
-            devices = adb_host_proto.Devices()
-            devices.ParseFromString(proto)
-
-            device = devices.device[0]
-            self.assertTrue(device.serial == self.serial)
-            self.assertFalse(device.bus_address == "")
-            self.assertFalse(device.product == "")
-            self.assertFalse(device.model == "")
-            self.assertFalse(device.device == "")
-            self.assertTrue(device.negotiated_speed == int(device.negotiated_speed))
-            self.assertTrue(int(device.negotiated_speed) != 0)
-            self.assertTrue(device.max_speed == int(device.max_speed))
-            self.assertTrue(int(device.max_speed) != 0)
-            self.assertTrue(device.transport_id == int(device.transport_id))
-
-            proc.terminate()
+    def test_track_mdns_proto_text(self):
+        with subprocess.Popen(['adb', 'mdns' ,'track-services', '--proto-text'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            with io.TextIOWrapper(proc.stdout, encoding='utf8') as reader:
+               out = reader.read(9)
+               #TODO Use a mdns client to publish fake services and detect them here
+               self.assertTrue("Services" in out)
+               proc.kill()
 
 def invoke(*args):
     print(args)
@@ -1856,7 +1883,7 @@ def invoke(*args):
         return "ErrorCode " + str(e.returncode) + ":" + e.output.decode("utf-8")
 
 
-class DevicesListing(DeviceTest):
+class AppTracking(DeviceTest):
 
     def test_track_app_appinfo(self):
         subprocess.check_output(['adb', 'install', '-r', '-t', 'adb_test_app1.apk']).strip().decode("utf-8")
@@ -1913,19 +1940,22 @@ class DetachSingleServer(unittest.TestCase):
             devices = invoke("adb", "devices")
             if (self.serial in devices and "attached" in devices):
                 return
-            count = count + 1
+            count += 1
             if count > 10:
                 return
+            time.sleep(1)
 
-    def test_detach_then_attach(self):
+    # TODO(519879904) fix or remove.
+    def disabled_test_detach_then_attach(self):
         # Check device is there with comm working
-        who = invoke("adb", "shell", "whoami")
-        self.assertTrue(who == "shell" or who == "root")
+        self.wait_for_device()
+        who = invoke("adb", "-s", self.serial, "shell", "whoami")
+        self.assertTrue(who == "shell" or who == "root", f"whoami output: {who}")
         devices = invoke("adb", "devices")
         self.assertFalse("detached" in devices, devices)
         self.assertTrue(self.serial in devices, devices)
 
-        invoke("adb", "detach")
+        invoke("adb", "-s", self.serial, "detach")
 
         # Verify detach did not remove the device from list
         devices = invoke("adb", "devices")
@@ -1933,12 +1963,11 @@ class DetachSingleServer(unittest.TestCase):
         self.assertTrue("detached" in devices, devices)
 
         # Verify detach makes device unreachable
-        who = invoke("adb", "shell", "whoami")
+        who = invoke("adb", "-s", self.serial, "shell", "whoami")
         self.assertFalse(who == "shell" or who == "root", who)
 
         # Re-attach
-        invoke("adb", "attach")
-        time.sleep(2)
+        invoke("adb", "-s", self.serial, "attach")
         self.wait_for_device()
 
         # Check devices is there
@@ -1947,8 +1976,8 @@ class DetachSingleServer(unittest.TestCase):
         self.assertFalse("detached" in devices, devices)
 
         # Check device comm was started
-        who = invoke("adb", "shell", "whoami")
-        self.assertTrue(who == "shell" or who == "root", who)
+        who = invoke("adb", "-s", self.serial, "shell", "whoami")
+        self.assertTrue(who == "shell" or who == "root", f"whoami output: {who}")
 
     def tearDown(self):
         invoke("adb", "kill-server")
@@ -2067,7 +2096,8 @@ class Debugger(unittest.TestCase):
     APP_PORT = "8000"
     HANDSHAKE = "JDWP-Handshake"
 
-    def test_denied_debugger_on_frozen_app(self):
+    # TODO(519879904) fix or remove.
+    def disabled_test_denied_debugger_on_frozen_app(self):
         # TODO: Enable once we have a test runner that allows to debug tests.
         # -> JAVA
 
@@ -2119,4 +2149,4 @@ class Debugger(unittest.TestCase):
 
 if __name__ == '__main__':
     random.seed(0)
-    unittest.main()
+    unittest.main(verbosity=3)

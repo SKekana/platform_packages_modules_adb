@@ -10,7 +10,7 @@ package {
 apex_defaults {
     name: "com.android.adbd-defaults",
 
-    defaults: ["r-launched-dcla-enabled-apex-module"],
+    defaults: ["r-launched-apex-module"],
 
     binaries: ["adbd"],
     compile_multilib: "both",
@@ -36,6 +36,10 @@ apex {
     name: "com.android.adbd",
     defaults: [
         "com.android.adbd-defaults",
+    ],
+    licenses: [
+        "packages_modules_adb_license",
+        "opensourcerequest",
     ],
 }
 

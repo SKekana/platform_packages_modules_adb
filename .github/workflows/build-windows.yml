@@ -1,0 +1,152 @@
+name: Build Windows adb.exe
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_TOOLS_VERSION: "37.0.1"
+
+jobs:
+  build-windows:
+    name: Build adb.exe (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 (CLANG64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-nasm
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-brotli
+            mingw-w64-clang-x86_64-fmt
+            mingw-w64-clang-x86_64-gtest
+            mingw-w64-clang-x86_64-lz4
+            mingw-w64-clang-x86_64-protobuf
+            mingw-w64-clang-x86_64-zstd
+            mingw-w64-clang-x86_64-zlib
+            patch
+            unzip
+
+      - name: Cache AOSP companion archives
+        id: vendor-cache
+        uses: actions/cache@v4
+        with:
+          path: .vendor-cache
+          key: aosp-vendor-${{ env.ANDROID_TOOLS_VERSION }}-v1
+
+      - name: Fetch and prepare AOSP companion dependencies
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p .vendor-cache _deps
+
+          if [ ! -f ".vendor-cache/android-tools-${ANDROID_TOOLS_VERSION}.tar.xz" ]; then
+            curl -fSL -o ".vendor-cache/android-tools-${ANDROID_TOOLS_VERSION}.tar.xz" \
+              "https://github.com/nmeum/android-tools/releases/download/${ANDROID_TOOLS_VERSION}/android-tools-${ANDROID_TOOLS_VERSION}.tar.xz"
+          fi
+          if [ ! -f ".vendor-cache/adbwinapi.zip" ]; then
+            curl -fSL -o ".vendor-cache/adbwinapi.zip" \
+              "https://github.com/msys2/adbwinapi/releases/download/${ANDROID_TOOLS_VERSION}/adbwinapi.zip"
+          fi
+          if [ ! -f ".vendor-cache/adbwinapi_sources.zip" ]; then
+            curl -fSL -o ".vendor-cache/adbwinapi_sources.zip" \
+              "https://github.com/msys2/adbwinapi/releases/download/${ANDROID_TOOLS_VERSION}/adbwinapi_sources.zip"
+          fi
+
+          # Extract only companion libraries (this repo provides adb itself)
+          tar -xf ".vendor-cache/android-tools-${ANDROID_TOOLS_VERSION}.tar.xz" \
+            -C _deps --strip-components=1 \
+            "android-tools-${ANDROID_TOOLS_VERSION}/vendor/boringssl" \
+            "android-tools-${ANDROID_TOOLS_VERSION}/vendor/core" \
+            "android-tools-${ANDROID_TOOLS_VERSION}/vendor/libbase" \
+            "android-tools-${ANDROID_TOOLS_VERSION}/vendor/libusb" \
+            "android-tools-${ANDROID_TOOLS_VERSION}/vendor/libziparchive" \
+            "android-tools-${ANDROID_TOOLS_VERSION}/vendor/logging" || true
+
+          # Replace any symlink placeholders in core/include
+          rm -rf _deps/vendor/core/include/cutils _deps/vendor/core/include/utils
+          cp -rL _deps/vendor/core/libcutils/include/cutils _deps/vendor/core/include/cutils
+          cp -rL _deps/vendor/core/libutils/include/utils _deps/vendor/core/include/utils
+
+          for d in boringssl core libbase libusb libziparchive logging; do
+            test -d "_deps/vendor/$d"
+          done
+
+          # Extract AdbWinApi headers and prebuilt DLLs
+          unzip -oq ".vendor-cache/adbwinapi_sources.zip" -d _deps/vendor
+          unzip -oq ".vendor-cache/adbwinapi.zip" -d _deps/adbwinapi
+
+          # Apply Windows MinGW compatibility fixes to vendored BoringSSL and libziparchive
+          patch -d _deps -p1 -N < cmake/vendor-windows.patch
+
+      - name: Configure and compile adb.exe
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          VENDOR_WIN_PATH="$(cygpath -m "$PWD/_deps/vendor")"
+          cmake -S cmake -B _build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DVENDOR_DIR="${VENDOR_WIN_PATH}" \
+            -DADB_PLATFORM_TOOLS_VERSION="${ANDROID_TOOLS_VERSION}" \
+            -DADB_BUILD_NUMBER="${GITHUB_SHA:0:12}"
+
+          cmake --build _build --target adb
+
+      - name: Package portable adb.exe bundle
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          cp _build/adb.exe dist/
+          cp _deps/adbwinapi/x64/AdbWinApi.dll dist/
+          cp _deps/adbwinapi/x64/AdbWinUsbApi.dll dist/
+
+          # Transitively bundle any MSYS2 runtime DLLs required so adb.exe runs standalone
+          changed=1
+          while [ "$changed" -eq 1 ]; do
+            changed=0
+            for bin in dist/*.exe dist/*.dll; do
+              while read -r dll; do
+                [ -f "$dll" ] || continue
+                base="$(basename "$dll")"
+                if [ ! -f "dist/$base" ]; then
+                  cp -v "$dll" "dist/$base"
+                  changed=1
+                fi
+              done < <(ldd "$bin" | awk '/\/clang64\/bin\// { print $3 }' | sort -u)
+            done
+          done
+
+          ls -lh dist/
+
+      - name: Verify standalone adb.exe
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          .\dist\adb.exe --version
+
+      - name: Upload adb.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adb-windows-x64
+          path: dist/
+          if-no-files-found: error

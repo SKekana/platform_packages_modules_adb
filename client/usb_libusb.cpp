@@ -32,16 +32,22 @@ LibUsbConnection::LibUsbConnection(std::unique_ptr<LibUsbDevice> device)
 
 void LibUsbConnection::Init() {
     detached_ = attached_devices.ShouldStartDetached(const_cast<LibUsbConnection&>(*this));
-    VLOG(USB) << "Device " << device_->GetSerial() << " created detached=" << detached_;
+    DLOG(USB) << "Device " << device_->GetSerial() << " created detached=" << detached_;
 }
 
 LibUsbConnection::~LibUsbConnection() {
-    VLOG(USB) << "LibUsbConnection(" << Serial() << "): destructing";
+    DLOG(USB) << "LibUsbConnection(" << Serial() << "): destructing";
     Stop();
 }
 
 void LibUsbConnection::OnError(const std::string& reason) {
     std::call_once(this->error_flag_, [this, reason]() {
+        // Clears halt condition for endpoints when an error is encountered. This logic was moved
+        // here from LibUsbDevice::ClaimInterface() where calling it as part of the open device
+        // flow would cause some devices to enter a state where communication was broken. See issue
+        // https://issuetracker.google.com/issues/404741058
+        device_->ClearEndpoints();
+
         // When a Windows machine goes to sleep it powers off all its USB host controllers to save
         // energy. When the machine awakens, it powers them up which causes all the endpoints
         // to be closed (which generates a read/write failure leading to us Close()ing the device).
@@ -59,7 +65,7 @@ void LibUsbConnection::HandleStop(const std::string& reason) {
     // layer. If a connection is detached it has merely been requested to stop transmitting and
     // release its resources.
     if (detached_) {
-        VLOG(USB) << "Not reporting error '" << reason << "' because device " << transport_->serial
+        DLOG(USB) << "Not reporting error '" << reason << "' because device " << transport_->name
                   << " is detached";
     } else {
         OnError(reason);
@@ -67,14 +73,14 @@ void LibUsbConnection::HandleStop(const std::string& reason) {
 }
 
 bool LibUsbConnection::Start() {
-    VLOG(USB) << "LibUsbConnection::Start()";
+    DLOG(USB) << "LibUsbConnection::Start()";
     std::lock_guard<std::mutex> lock(mutex_);
     if (running_) {
-        VLOG(USB) << "LibUsbConnection(" << Serial() << "): already started";
+        DLOG(USB) << "LibUsbConnection(" << Serial() << "): already started";
     }
 
     if (!device_->Open()) {
-        VLOG(USB) << "Unable to start " << Serial() << ": Failed to open device";
+        DLOG(USB) << "Unable to start " << Serial() << ": Failed to open device";
         return false;
     }
 
@@ -87,28 +93,14 @@ bool LibUsbConnection::Start() {
 
 void LibUsbConnection::StartReadThread() {
     read_thread_ = std::thread([this]() {
-        LOG(INFO) << Serial() << ": read thread spawning";
+        DLOG(USB) << Serial() << ": read thread spawning";
         while (true) {
             auto packet = std::make_unique<apacket>();
             if (!device_->Read(packet.get())) {
                 PLOG(INFO) << Serial() << ": read failed";
                 break;
             }
-
-            bool got_stls_cmd = false;
-            if (packet->msg.command == A_STLS) {
-                got_stls_cmd = true;
-            }
-
             transport_->HandleRead(std::move(packet));
-
-            // If we received the STLS packet, we are about to perform the TLS
-            // handshake. So this read thread must stop and resume after the
-            // handshake completes otherwise this will interfere in the process.
-            if (got_stls_cmd) {
-                LOG(INFO) << Serial() << ": Received STLS packet. Stopping read thread.";
-                break;
-            }
         }
         HandleStop("read thread stopped");
     });
@@ -116,7 +108,7 @@ void LibUsbConnection::StartReadThread() {
 
 void LibUsbConnection::StartWriteThread() {
     write_thread_ = std::thread([this]() {
-        LOG(INFO) << Serial() << ": write thread spawning";
+        DLOG(USB) << Serial() << ": write thread spawning";
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_);
             ScopedLockAssertion assume_locked(mutex_);
@@ -141,7 +133,7 @@ void LibUsbConnection::StartWriteThread() {
 }
 
 bool LibUsbConnection::DoTlsHandshake(RSA* key, std::string* auth_key) {
-    LOG(WARNING) << "TlsHandshake is not supported by libusb backen";
+    LOG(WARNING) << "TlsHandshake is not supported by libusb backend";
     return false;
 }
 
@@ -219,10 +211,10 @@ bool LibUsbConnection::SupportsDetach() const {
 }
 
 bool LibUsbConnection::Attach(std::string*) {
-    VLOG(USB) << "LibUsbConnection::Attach";
+    DLOG(USB) << "LibUsbConnection::Attach";
 
     if (!detached_) {
-        VLOG(USB) << "Already attached";
+        DLOG(USB) << "Already attached";
         return true;
     }
 
@@ -231,9 +223,9 @@ bool LibUsbConnection::Attach(std::string*) {
 }
 
 bool LibUsbConnection::Detach(std::string*) {
-    VLOG(USB) << "LibUsbConnection::Detach";
+    DLOG(USB) << "LibUsbConnection::Detach";
     if (detached_) {
-        VLOG(USB) << "Already detached";
+        DLOG(USB) << "Already detached";
         return true;
     }
 

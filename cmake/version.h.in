@@ -1,0 +1,11 @@
+#pragma once
+
+#include <string>
+
+namespace android {
+namespace build {
+inline std::string GetBuildNumber() {
+    return "@ADB_BUILD_NUMBER@";
+}
+}  // namespace build
+}  // namespace android

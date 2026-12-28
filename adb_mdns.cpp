@@ -14,11 +14,10 @@
  * limitations under the License.
  */
 
-#define TRACE_TAG TRANSPORT
-
 #include "adb_mdns.h"
 
 #include <algorithm>
+#include <atomic>
 #include <set>
 
 #include <android-base/stringprintf.h>
@@ -26,10 +25,7 @@
 
 #include "adb_trace.h"
 
-#define ADB_FULL_MDNS_SERVICE_TYPE(atype) ("_" atype "._tcp")
-const char* kADBDNSServices[] = {ADB_FULL_MDNS_SERVICE_TYPE(ADB_MDNS_SERVICE_TYPE),
-                                 ADB_FULL_MDNS_SERVICE_TYPE(ADB_MDNS_TLS_PAIRING_TYPE),
-                                 ADB_FULL_MDNS_SERVICE_TYPE(ADB_MDNS_TLS_CONNECT_TYPE)};
+const char* kADBDNSServices[] = {ADB_SERVICE_TCP, ADB_SERVICE_PAIR, ADB_SERVICE_TLS};
 
 #if ADB_HOST
 namespace {
@@ -54,13 +50,13 @@ void config_auto_connect_services() {
     }
 
     if (strcmp(srvs, "0") == 0) {
-        D("Disabling all auto-connecting");
+        DLOG(TRANSPORT) << "Disabling all auto-connecting";
         g_autoconn_allowedlist.clear();
         return;
     }
 
     if (strcmp(srvs, "all") == 0) {
-        D("Allow all auto-connecting");
+        DLOG(TRANSPORT) << "Allow all auto-connecting";
         g_autoconn_allowedlist.insert(kADBTransportServiceRefIndex);
         return;
     }
@@ -87,10 +83,36 @@ void config_auto_connect_services() {
         res += kADBDNSServices[i];
         res += ",";
     });
-    D("mdns auto-connect allowedlist: [%s]", res.data());
+    DLOG(TRANSPORT) << android::base::StringPrintf("mdns auto-connect allowedlist: [%s]",
+                                                   res.data());
 }
 
 }  // namespace
+
+bool adb_DNSServiceShouldAutoConnect(std::string_view reg_type, std::string_view service_name) {
+    config_auto_connect_services();
+
+    // Try to auto-connect to any "_adb" or "_adb-tls-connect" services excluding emulator services.
+    std::optional<int> index = adb_DNSServiceIndexByName(reg_type);
+    if (!index) {
+        DLOG(MDNS) << "Unknown index for '" << reg_type << "'";
+        return false;
+    }
+
+    if (!g_autoconn_allowedlist.contains(*index)) {
+        DLOG(MDNS) << "Auto-connect for reg_type '" << reg_type << "' disabled";
+        return false;
+    }
+    // Ignore adb-EMULATOR* service names, as it interferes with the
+    // emulator ports that are already connected.
+    if (android::base::StartsWith(service_name, "adb-EMULATOR")) {
+        DLOG(MDNS) << "Ignoring emulator transport service [" << service_name << "]";
+        return false;
+    }
+    return true;
+}
+
+#endif  // ADB_HOST
 
 std::optional<int> adb_DNSServiceIndexByName(std::string_view reg_type) {
     for (int i = 0; i < kNumADBDNSServices; ++i) {
@@ -100,27 +122,3 @@ std::optional<int> adb_DNSServiceIndexByName(std::string_view reg_type) {
     }
     return std::nullopt;
 }
-
-bool adb_DNSServiceShouldAutoConnect(std::string_view reg_type, std::string_view service_name) {
-    config_auto_connect_services();
-
-    // Try to auto-connect to any "_adb" or "_adb-tls-connect" services excluding emulator services.
-    std::optional<int> index = adb_DNSServiceIndexByName(reg_type);
-    if (!index ||
-        (index != kADBTransportServiceRefIndex && index != kADBSecureConnectServiceRefIndex)) {
-        return false;
-    }
-    if (!g_autoconn_allowedlist.contains(*index)) {
-        D("Auto-connect for reg_type '%s' disabled", reg_type.data());
-        return false;
-    }
-    // Ignore adb-EMULATOR* service names, as it interferes with the
-    // emulator ports that are already connected.
-    if (android::base::StartsWith(service_name, "adb-EMULATOR")) {
-        LOG(INFO) << "Ignoring emulator transport service [" << service_name << "]";
-        return false;
-    }
-    return true;
-}
-
-#endif  // ADB_HOST

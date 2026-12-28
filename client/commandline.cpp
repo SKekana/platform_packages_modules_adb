@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-#define TRACE_TAG ADB
-
 #include "sysdeps.h"
 
 #include <assert.h>
@@ -36,12 +34,15 @@
 #include <string>
 #include <thread>
 #include <vector>
+using namespace std::string_literals;
 
 #include <android-base/file.h>
 #include <android-base/logging.h>
 #include <android-base/parseint.h>
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
+
+#include "client/host_services.h"
 
 #if defined(_WIN32)
 #define _POSIX
@@ -51,14 +52,13 @@
 #include <termios.h>
 #endif
 
-#include <google/protobuf/text_format.h>
-
 #include "adb.h"
 #include "adb_auth.h"
 #include "adb_client.h"
 #include "adb_host.pb.h"
 #include "adb_install.h"
 #include "adb_io.h"
+#include "adb_known_hosts.pb.h"
 #include "adb_unique_fd.h"
 #include "adb_utils.h"
 #include "app_processes.pb.h"
@@ -304,15 +304,15 @@ int read_and_dump_protocol(borrowed_fd fd, StandardStreamsCallbackInterface* cal
     }
     while (protocol->Read()) {
       if (protocol->id() == ShellProtocol::kIdStdout) {
-        if (!callback->OnStdout(protocol->data(), protocol->data_length())) {
-          exit_code = SIGPIPE + 128;
-          break;
-        }
+          if (!callback->OnStdoutReceived(protocol->data(), protocol->data_length())) {
+              exit_code = SIGPIPE + 128;
+              break;
+          }
       } else if (protocol->id() == ShellProtocol::kIdStderr) {
-        if (!callback->OnStderr(protocol->data(), protocol->data_length())) {
-          exit_code = SIGPIPE + 128;
-          break;
-        }
+          if (!callback->OnStderrReceived(protocol->data(), protocol->data_length())) {
+              exit_code = SIGPIPE + 128;
+              break;
+          }
       } else if (protocol->id() == ShellProtocol::kIdExit) {
         // data() returns a char* which doesn't have defined signedness.
         // Cast to uint8_t to prevent 255 from being sign extended to INT_MIN,
@@ -334,14 +334,16 @@ int read_and_dump(borrowed_fd fd, bool use_shell_protocol,
       char raw_buffer[BUFSIZ];
       char* buffer_ptr = raw_buffer;
       while (true) {
-        D("read_and_dump(): pre adb_read(fd=%d)", fd.get());
-        int length = adb_read(fd, raw_buffer, sizeof(raw_buffer));
-        D("read_and_dump(): post adb_read(fd=%d): length=%d", fd.get(), length);
-        if (length <= 0) {
-          break;
-        }
-        if (!callback->OnStdout(buffer_ptr, length)) {
-          break;
+          DLOG(ADB) << android::base::StringPrintf("read_and_dump(): pre adb_read(fd=%d)",
+                                                   fd.get());
+          int length = adb_read(fd, raw_buffer, sizeof(raw_buffer));
+          DLOG(ADB) << android::base::StringPrintf(
+                  "read_and_dump(): post adb_read(fd=%d): length=%d", fd.get(), length);
+          if (length <= 0) {
+              break;
+          }
+        if (!callback->OnStdoutReceived(buffer_ptr, length)) {
+            break;
         }
       }
     }
@@ -397,7 +399,7 @@ bool copy_to_file(int inFd, int outFd) {
     int old_stdin_mode = -1;
     int old_stdout_mode = -1;
 
-    D("copy_to_file(%d -> %d)", inFd, outFd);
+    DLOG(ADB) << android::base::StringPrintf("copy_to_file(%d -> %d)", inFd, outFd);
 
     stdinout_raw_prologue(inFd, outFd, old_stdin_mode, old_stdout_mode);
 
@@ -408,11 +410,12 @@ bool copy_to_file(int inFd, int outFd) {
             len = adb_read(inFd, buf.data(), buf.size());
         }
         if (len == 0) {
-            D("copy_to_file() : read 0 bytes; exiting");
+            DLOG(ADB) << "copy_to_file() : read 0 bytes; exiting";
             break;
         }
         if (len < 0) {
-            D("copy_to_file(): read failed: %s", strerror(errno));
+            DLOG(ADB) << android::base::StringPrintf("copy_to_file(): read failed: %s",
+                                                     strerror(errno));
             result = false;
             break;
         }
@@ -427,7 +430,8 @@ bool copy_to_file(int inFd, int outFd) {
 
     stdinout_raw_epilogue(inFd, outFd, old_stdin_mode, old_stdout_mode);
 
-    D("copy_to_file() finished with %s after %lu bytes", result ? "success" : "failure", total);
+    DLOG(ADB) << android::base::StringPrintf("copy_to_file() finished with %s after %lu bytes",
+                                             result ? "success" : "failure", total);
     return result;
 }
 
@@ -529,14 +533,18 @@ static void stdin_read_thread_loop(void* x) {
 
     while (true) {
         // Use unix_read_interruptible() rather than adb_read() for stdin.
-        D("stdin_read_thread_loop(): pre unix_read_interruptible(fdi=%d,...)", args->stdin_fd);
+        DLOG(ADB) << android::base::StringPrintf(
+                "stdin_read_thread_loop(): pre unix_read_interruptible(fdi=%d,...)",
+                args->stdin_fd);
         int r = unix_read_interruptible(args->stdin_fd, buffer_ptr,
                                         buffer_size);
         if (r == -1 && errno == EINTR) {
             send_window_size_change(args->stdin_fd, args->protocol);
             continue;
         }
-        D("stdin_read_thread_loop(): post unix_read_interruptible(fdi=%d,...)", args->stdin_fd);
+        DLOG(ADB) << android::base::StringPrintf(
+                "stdin_read_thread_loop(): post unix_read_interruptible(fdi=%d,...)",
+                args->stdin_fd);
         if (r <= 0) {
             // Only devices using the shell protocol know to close subprocess
             // stdin. For older devices we want to just leave the connection
@@ -766,10 +774,10 @@ static int adb_shell(int argc, const char** argv) {
         }
     }
 
-    D("shell -e 0x%x t=%d use_shell_protocol=%s shell_type_arg=%s\n",
-      escape_char, tty,
-      use_shell_protocol ? "true" : "false",
-      (shell_type_arg == kShellServiceArgPty) ? "pty" : "raw");
+    DLOG(ADB) << android::base::StringPrintf(
+            "shell -e 0x%x t=%d use_shell_protocol=%s shell_type_arg=%s", escape_char, tty,
+            use_shell_protocol ? "true" : "false",
+            (shell_type_arg == kShellServiceArgPty) ? "pty" : "raw");
 
     // Raw mode is only supported when talking to a new device *and* using the shell protocol.
     if (!use_shell_protocol) {
@@ -809,10 +817,11 @@ static int adb_abb(int argc, const char** argv) {
     constexpr bool empty_command = false;
 
     std::vector<const char*> args(argv + optind, argv + argc);
-    std::string service_string = "abb:" + android::base::Join(args, ABB_ARG_DELIMETER);
+    std::string service_string = "abb:" + android::base::Join(args, ABB_ARG_DELIMITER);
 
-    D("abb -e 0x%x [%*.s]\n", escape_char, static_cast<int>(service_string.size()),
-      service_string.data());
+    DLOG(ADB) << android::base::StringPrintf("abb -e 0x%x [%*.s]", escape_char,
+                                             static_cast<int>(service_string.size()),
+                                             service_string.data());
 
     return RemoteShell(use_shell_protocol, shell_type_arg, escape_char, empty_command,
                        service_string);
@@ -1055,6 +1064,15 @@ static bool wait_for_device(const char* service,
 
 static bool adb_root(const char* command) {
     std::string error;
+    std::string state;
+
+    // Query current state (e.g. device, recovery) for subsequent "wait-for"
+    // reference.
+    if (!adb_query(format_host_command("get-state"), &state, &error)) {
+        fprintf(stderr, "get-state error: %s\n", error.c_str());
+        return false;
+    }
+    state = android::base::Trim(state);
 
     TransportId transport_id;
     unique_fd fd(adb_connect(&transport_id, android::base::StringPrintf("%s:", command), &error));
@@ -1102,8 +1120,11 @@ static bool adb_root(const char* command) {
     // Wait for the device to come back.
     // If we were using a specific transport ID, there's nothing we can wait for.
     if (previous_id == 0) {
+        std::string wait_for_command = "wait-for-" + state;
+        DLOG(ADB) << android::base::StringPrintf("wait for device to come back (%s)",
+                                                 wait_for_command.c_str());
         adb_set_transport(previous_type, previous_serial, 0);
-        wait_for_device("wait-for-device", 12000ms);
+        wait_for_device(wait_for_command.c_str(), 12000ms);
     }
 
     return true;
@@ -1172,7 +1193,7 @@ static void write_zeros(int bytes, borrowed_fd fd) {
     int old_stdout_mode = -1;
     std::vector<char> buf(bytes);
 
-    D("write_zeros(%d) -> %d", bytes, fd.get());
+    DLOG(ADB) << android::base::StringPrintf("write_zeros(%d) -> %d", bytes, fd.get());
 
     stdinout_raw_prologue(-1, fd.get(), old_stdin_mode, old_stdout_mode);
 
@@ -1185,7 +1206,7 @@ static void write_zeros(int bytes, borrowed_fd fd) {
 
     stdinout_raw_prologue(-1, fd.get(), old_stdin_mode, old_stdout_mode);
 
-    D("write_zeros() finished");
+    DLOG(ADB) << "write_zeros() finished";
 }
 
 static int backup(int argc, const char** argv) {
@@ -1224,7 +1245,7 @@ static int backup(int argc, const char** argv) {
         cmd += " " + escape_arg(*argv++);
     }
 
-    D("backup. filename=%s cmd=%s", filename, cmd.c_str());
+    DLOG(ADB) << android::base::StringPrintf("backup. filename=%s cmd=%s", filename, cmd.c_str());
     std::string error;
     unique_fd fd(adb_connect(cmd, &error));
     if (fd < 0) {
@@ -1260,7 +1281,7 @@ static int restore(int argc, const char** argv) {
         cmd += " " + escape_arg(*argv++);
     }
 
-    D("restore. filename=%s cmd=%s", filename, cmd.c_str());
+    DLOG(ADB) << android::base::StringPrintf("restore. filename=%s cmd=%s", filename, cmd.c_str());
 
     std::string error;
     unique_fd fd(adb_connect(cmd, &error));
@@ -1379,13 +1400,13 @@ class AdbServerStateStreamsCallback : public DefaultStandardStreamsCallback {
   public:
     AdbServerStateStreamsCallback() : DefaultStandardStreamsCallback(nullptr, nullptr) {}
 
-    bool OnStdout(const char* buffer, size_t length) override {
-        return OnStream(&output_, nullptr, buffer, length, false);
+    bool OnStdoutReceived(const char* buffer, size_t length) override {
+        return SendTo(&output_, nullptr, buffer, length, false);
     }
 
     int Done(int status) {
         if (output_.size() < 4) {
-            return OnStream(nullptr, stdout, output_.data(), output_.length(), false);
+            return SendTo(nullptr, stdout, output_.data(), output_.length(), false);
         }
 
         // Skip the 4-hex prefix
@@ -1397,41 +1418,12 @@ class AdbServerStateStreamsCallback : public DefaultStandardStreamsCallback {
         std::string string_proto;
         google::protobuf::TextFormat::PrintToString(binary_proto, &string_proto);
 
-        return OnStream(nullptr, stdout, string_proto.data(), string_proto.length(), false);
+        return SendTo(nullptr, stdout, string_proto.data(), string_proto.length(), false);
     }
 
   private:
     std::string output_;
     DISALLOW_COPY_AND_ASSIGN(AdbServerStateStreamsCallback);
-};
-
-// A class that prints out human readable form of the protobuf message for "track-app" service
-// (received in binary format).
-class TrackAppStreamsCallback : public DefaultStandardStreamsCallback {
-  public:
-    TrackAppStreamsCallback() : DefaultStandardStreamsCallback(nullptr, nullptr) {}
-
-    // Assume the buffer contains at least 4 bytes of valid data.
-    bool OnStdout(const char* buffer, size_t length) override {
-        if (length < 4) return true;  // Unexpected length received. Do nothing.
-
-        adb::proto::AppProcesses binary_proto;
-        // The first 4 bytes are the length of remaining content in hexadecimal format.
-        binary_proto.ParseFromString(std::string(buffer + 4, length - 4));
-        char summary[24];  // The following string includes digits and 16 fixed characters.
-        int written = snprintf(summary, sizeof(summary), "Process count: %d\n",
-                               binary_proto.process_size());
-        if (!OnStream(nullptr, stdout, summary, written, false)) {
-          return false;
-        }
-
-        std::string string_proto;
-        google::protobuf::TextFormat::PrintToString(binary_proto, &string_proto);
-        return OnStream(nullptr, stdout, string_proto.data(), string_proto.length(), false);
-    }
-
-  private:
-    DISALLOW_COPY_AND_ASSIGN(TrackAppStreamsCallback);
 };
 
 static int adb_connect_command_bidirectional(const std::string& command) {
@@ -1696,7 +1688,7 @@ int adb_commandline(int argc, const char** argv) {
         }
         server_socket_str = temp;
     }
-    VLOG(ADB) << "Using server socket: " << server_socket_str;
+    DLOG(ADB) << "Using server socket: " << server_socket_str;
 
     bool server_start =
             is_daemon || is_server || (argc > 0 && strcmp(argv[0], "start-server") == 0);
@@ -1975,19 +1967,48 @@ int adb_commandline(int argc, const char** argv) {
             error_exit("failed to check server version: %s", error.c_str());
         }
 
-        std::string query = "host:mdns:";
         if (!strcmp(argv[0], "check")) {
-            if (argc != 1) error_exit("mdns %s doesn't take any arguments", argv[0]);
-            query += "check";
+            if (argc != 1) {
+                error_exit("mdns %s doesn't take any arguments", argv[0]);
+            }
+            return adb_query_command("host:mdns:check");
         } else if (!strcmp(argv[0], "services")) {
-            if (argc != 1) error_exit("mdns %s doesn't take any arguments", argv[0]);
-            query += "services";
+            if (argc != 1) {
+                error_exit("mdns %s doesn't take any arguments", argv[0]);
+            }
             printf("List of discovered mdns services\n");
+            return adb_query_command("host:mdns:services");
+        } else if (!strcmp(argv[0], "list-known-hosts")) {
+            if (argc != 2) {
+                error_exit("mdns %s takes two arguments", argv[0]);
+            }
+
+            std::string service = "host:"s + HostServices::kListMdnsKnownHosts;
+            if (!strcmp(argv[1], "--proto-binary")) {
+                return adb_connect_command(service);
+            } else if (!strcmp(argv[1], "--proto-text")) {
+                ProtoBinaryToText<adb::proto::AdbKnownHosts> callback("\nKnown mDNS hosts:\n");
+                return adb_connect_command(service, nullptr, &callback);
+            } else {
+                error_exit("unknown mdns command [%s] flag '%s'", argv[0], argv[1]);
+            }
+        } else if (!strcmp(argv[0], "track-services")) {
+            if (argc != 2) {
+                error_exit("mdns %s takes two arguments", argv[0]);
+            }
+
+            std::string service = "host:"s + HostServices::kTrackMdnsServices;
+            if (!strcmp(argv[1], "--proto-binary")) {
+                return adb_connect_command(service);
+            } else if (!strcmp(argv[1], "--proto-text")) {
+                ProtoBinaryToText<adb::proto::MdnsServices> callback("\nServices:\n");
+                return adb_connect_command(service, nullptr, &callback);
+            } else {
+                error_exit("unknown mdns command [%s] flag '%s'", argv[0], argv[1]);
+            }
         } else {
             error_exit("unknown mdns command [%s]", argv[0]);
         }
-
-        return adb_query_command(query);
     }
     /* do_sync_*() commands */
     else if (!strcmp(argv[0], "ls")) {
@@ -2078,7 +2099,7 @@ int adb_commandline(int argc, const char** argv) {
                                             "system", "system_ext", "vendor"};
         bool found = false;
         for (const auto& partition : partitions) {
-            if (src == "all" || src == partition) {
+            if (src == "all" || src == partition || (src == "/" + partition)) {
                 std::string src_dir{product_file(partition)};
                 if (!directory_exists(src_dir)) continue;
                 found = true;
@@ -2127,7 +2148,7 @@ int adb_commandline(int argc, const char** argv) {
         if (!CanUseFeature(*features, kFeatureTrackApp)) {
             error_exit("track-app is not supported by the device");
         }
-        TrackAppStreamsCallback callback;
+        ProtoBinaryToText<adb::proto::AppProcesses> callback("\nProcesses:\n");
         if (argc == 1) {
             return adb_connect_command("track-app", nullptr, &callback);
         } else if (argc == 2) {
@@ -2198,11 +2219,11 @@ int adb_commandline(int argc, const char** argv) {
             }
         }
     } else if (!strcmp(argv[0], "inc-server")) {
-        if (argc < 4) {
+        if (argc < 3) {
 #ifdef _WIN32
-            error_exit("usage: adb inc-server CONNECTION_HANDLE OUTPUT_HANDLE FILE1 FILE2 ...");
+            error_exit("usage: adb inc-server CONNECTION_HANDLE OUTPUT_HANDLE [FILE1 FILE2 ...]");
 #else
-            error_exit("usage: adb inc-server CONNECTION_FD OUTPUT_FD FILE1 FILE2 ...");
+            error_exit("usage: adb inc-server CONNECTION_FD OUTPUT_FD [FILE1 FILE2 ...]");
 #endif
         }
         int connection_fd = atoi(argv[1]);

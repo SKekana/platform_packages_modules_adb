@@ -14,16 +14,19 @@
  * limitations under the License.
  */
 
-#include "adb_wifi.h"
+#include "adbd_wifi.h"
+
+#include <adbd_auth.h>
+
+#if defined(__ANDROID__)
 
 #include <unistd.h>
 #include <optional>
 
-#include <adbd_auth.h>
-#include <android-base/properties.h>
-
 #include "adb.h"
+#include "adbd_wifi.h"
 #include "daemon/mdns.h"
+#include "daemon/mdns_pre37.h"
 #include "sysdeps.h"
 #include "transport.h"
 
@@ -41,10 +44,6 @@ static void adb_disconnected(void* unused, atransport* t) {
     CHECK(t->auth_id.has_value());
     adbd_auth_tls_device_disconnected(auth_ctx, kAdbTransportTypeWifi, t->auth_id.value());
 }
-
-// TODO(b/31559095): need bionic host so that we can use 'prop_info' returned
-// from WaitForProperty
-#if defined(__ANDROID__)
 
 class TlsServer {
   public:
@@ -147,13 +146,25 @@ void TlsServer::OnFdEvent(int fd, unsigned ev) {
 
 TlsServer* sTlsServer = nullptr;
 
-const char kWifiEnabledProp[] = "persist.adb.tls_server.enable";
 
-static void enable_wifi_debugging() {
-    start_mdnsd();
+}  // namespace
 
+static void adbd_send_tls_server_port(uint16_t port) {
+    if (__builtin_available(android 37, *)) {
+        LOG(INFO) << "Sending TLS port to framework via adbdauth '" << port << "'";
+        adbd_auth_send_tls_server_port(auth_ctx, port);
+        return;
+    }
+    send_tls_server_port_pre37(port);
+}
+
+void enable_wifi_debugging() {
     if (sTlsServer != nullptr) {
-        delete sTlsServer;
+        // The TLS server is already up. This is a noop. But the Framework may still expect to get
+        // sent the tls port.
+        LOG(INFO) << "enable_wifi_debugging noop, still sending port=" << sTlsServer->port();
+        adbd_send_tls_server_port(sTlsServer->port());
+        return;
     }
     sTlsServer = new TlsServer(0);
     if (!sTlsServer->Start()) {
@@ -164,68 +175,44 @@ static void enable_wifi_debugging() {
     }
 
     // Start mdns connect service for discovery
-    register_adb_secure_connect_service(sTlsServer->port());
+    register_adb_tls_service(sTlsServer->port());
     LOG(INFO) << "adb wifi started on port " << sTlsServer->port();
     adbd_send_tls_server_port(sTlsServer->port());
 }
 
-static void disable_wifi_debugging() {
+void disable_wifi_debugging() {
     if (sTlsServer != nullptr) {
         delete sTlsServer;
         sTlsServer = nullptr;
     }
-    if (is_adb_secure_connect_service_registered()) {
-        unregister_adb_secure_connect_service();
-    }
+
+    unregister_adb_tls_service();
+
     kick_all_tcp_tls_transports();
     LOG(INFO) << "adb wifi stopped";
     adbd_send_tls_server_port(0);
 }
 
-// Watches for the #kWifiEnabledProp property to toggle the TlsServer
-static void start_wifi_enabled_observer() {
-    std::thread([]() {
-        bool wifi_enabled = false;
-        while (true) {
-            std::string toggled_val = wifi_enabled ? "0" : "1";
-            LOG(INFO) << "Waiting for " << kWifiEnabledProp << "=" << toggled_val;
-
-            if (WaitForProperty(kWifiEnabledProp, toggled_val)) {
-                wifi_enabled = !wifi_enabled;
-                LOG(INFO) << kWifiEnabledProp << " changed to " << toggled_val;
-                if (wifi_enabled) {
-                    enable_wifi_debugging();
-                } else {
-                    disable_wifi_debugging();
-                }
-            }
-        }
-    }).detach();
-}
-#endif  //__ANDROID__
-
-}  // namespace
-
 void adbd_wifi_init(AdbdAuthContext* ctx) {
     auth_ctx = ctx;
-#if defined(__ANDROID__)
-    start_wifi_enabled_observer();
-#endif  //__ANDROID__
+    if (__builtin_available(android 37, *)) {
+        LOG(INFO) << "wifi_init: Expecting lifecycle message over adbdauth";
+        return;
+    }
+    adb_wifi_init_pre37();
 }
 
 void adbd_wifi_secure_connect(atransport* t) {
     t->AddDisconnect(&adb_disconnect);
     handle_online(t);
     send_connect(t);
-    LOG(INFO) << __func__ << ": connected " << t->serial;
+    LOG(INFO) << __func__ << ": connected " << t->name;
     t->auth_id = adbd_auth_tls_device_connected(auth_ctx, kAdbTransportTypeWifi, t->auth_key.data(),
                                                 t->auth_key.size());
 }
-
-void adbd_send_tls_server_port(uint16_t port) {
-    if (__builtin_available(android 37, *)) {
-        adbd_auth_send_tls_server_port(auth_ctx, port);
-    } else {
-        LOG(WARNING) << "Unable to advertise TLS port, API unavailable";
-    }
-}
+#else
+void enable_wifi_debugging() {}
+void disable_wifi_debugging() {}
+void adbd_wifi_init(AdbdAuthContext*) {}
+void adbd_wifi_secure_connect(atransport*) {}
+#endif  //__ANDROID__

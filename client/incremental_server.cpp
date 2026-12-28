@@ -14,12 +14,8 @@
  * limitations under the License.
  */
 
-#define TRACE_TAG INCREMENTAL
-
 #include "incremental_server.h"
 
-#include <android-base/endian.h>
-#include <android-base/strings.h>
 #include <inttypes.h>
 #include <lz4.h>
 #include <stdio.h>
@@ -33,6 +29,9 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
+
+#include <android-base/endian.h>
+#include <android-base/strings.h>
 
 #include "adb.h"
 #include "adb_client.h"
@@ -304,7 +303,8 @@ bool IncrementalServer::SkipToRequest(void* buffer, size_t* size, bool blocking)
             auto err = errno;
             (void)WriteFdExactly(output_fd_, buffer_.data(), buffer_.size());
             if (res < 0) {
-                D("Failed to poll: %s", strerror(err));
+                DLOG(INCREMENTAL) << android::base::StringPrintf("Failed to poll: %s",
+                                                                 strerror(err));
                 return false;
             }
             if (blocking) {
@@ -326,7 +326,15 @@ bool IncrementalServer::SkipToRequest(void* buffer, size_t* size, bool blocking)
             continue;
         }
 
-        D("Failed to read from fd %d: %d. Exit", adb_fd_.get(), errno);
+        // Nothing was read. Remove the padding added before the read.
+        buffer_.resize(bsize);
+        if (r == 0) {
+            DLOG(INCREMENTAL) << android::base::StringPrintf("Disconnected from fd %d. Exit",
+                                                             adb_fd_.get());
+        } else {
+            DLOG(INCREMENTAL) << android::base::StringPrintf("Failed to read from fd %d: %d. Exit",
+                                                             adb_fd_.get(), errno);
+        }
         break;
     }
     // socket is closed. print remaining messages
@@ -412,7 +420,9 @@ auto IncrementalServer::SendDataBlock(FileId fileId, BlockIdx blockIdx, bool flu
     auto& file = files_[fileId];
     if (blockIdx >= static_cast<long>(file.sentBlocks.size())) {
         // may happen as we schedule some extra blocks for reported page misses
-        D("Skipped reading file %s at block %" PRId32 " (past end).", file.filepath, blockIdx);
+        DLOG(INCREMENTAL) << android::base::StringPrintf("Skipped reading file %s at block %" PRId32
+                                                         " (past end).",
+                                                         file.filepath, blockIdx);
         return SendResult::Skipped;
     }
     if (file.sentBlocks[blockIdx]) {
@@ -533,12 +543,14 @@ bool IncrementalServer::ServingComplete(std::optional<TimePoint> startTime, int 
     servingComplete_ = true;
     using namespace std::chrono;
     auto endTime = high_resolution_clock::now();
-    D("Streaming completed.\n"
-      "Misses: %d, of those unique: %d; sent compressed: %d, uncompressed: "
-      "%d, mb: %.3f\n"
-      "Total time taken: %.3fms",
-      missesCount, missesSent, compressed_, uncompressed_, sentSize_ / 1024.0 / 1024.0,
-      duration_cast<microseconds>(endTime - (startTime ? *startTime : endTime)).count() / 1000.0);
+    DLOG(INCREMENTAL) << android::base::StringPrintf(
+            "Streaming completed.\n"
+            "Misses: %d, of those unique: %d; sent compressed: %d, uncompressed: "
+            "%d, mb: %.3f\n"
+            "Total time taken: %.3fms",
+            missesCount, missesSent, compressed_, uncompressed_, sentSize_ / 1024.0 / 1024.0,
+            duration_cast<microseconds>(endTime - (startTime ? *startTime : endTime)).count() /
+                    1000.0);
     return true;
 }
 
@@ -604,16 +616,18 @@ bool IncrementalServer::Serve() {
                         break;
                     }
 
-                    if (VLOG_IS_ON(INCREMENTAL)) {
+                    if (ADB_TRACE_IS_ON(INCREMENTAL, android::base::DEBUG)) {
                         auto& file = files_[fileId];
                         auto posP = std::find(file.PriorityBlocks().begin(),
                                               file.PriorityBlocks().end(), blockIdx);
-                        D("\tMISSING BLOCK: reading file %d block %04d (in priority: %d of %d)",
-                          (int)fileId, (int)blockIdx,
-                          posP == file.PriorityBlocks().end()
-                                  ? -1
-                                  : int(posP - file.PriorityBlocks().begin()),
-                          int(file.PriorityBlocks().size()));
+                        DLOG(INCREMENTAL) << android::base::StringPrintf(
+                                "\tMISSING BLOCK: reading file %d block %04d (in priority: %d of "
+                                "%d)",
+                                (int)fileId, (int)blockIdx,
+                                posP == file.PriorityBlocks().end()
+                                        ? -1
+                                        : int(posP - file.PriorityBlocks().begin()),
+                                int(file.PriorityBlocks().size()));
                     }
 
                     if (auto res = SendDataBlock(fileId, blockIdx, true);
@@ -641,7 +655,8 @@ bool IncrementalServer::Serve() {
                                 fileId);
                         break;
                     }
-                    D("Received prefetch request for file_id %" PRId16 ".", fileId);
+                    DLOG(INCREMENTAL) << android::base::StringPrintf(
+                            "Received prefetch request for file_id %" PRId16 ".", fileId);
                     prefetches_.emplace_back(files_[fileId]);
                     break;
                 }
@@ -676,11 +691,20 @@ static std::pair<unique_fd, int64_t> open_signature(int64_t file_size, const cha
 
     unique_fd fd(adb_open(signature_file.c_str(), O_RDONLY));
     if (fd < 0) {
-        D("No signature file found for '%s'('%s')", filepath, signature_file.c_str());
+        DLOG(INCREMENTAL) << android::base::StringPrintf("No signature file found for '%s'('%s')",
+                                                         filepath, signature_file.c_str());
         return {};
     }
 
-    auto [tree_offset, tree_size] = skip_id_sig_headers(fd);
+    std::string error;
+    auto res = skip_id_sig_headers(fd, &error);
+    if (!res.has_value()) {
+        DLOG(INCREMENTAL) << android::base::StringPrintf("Invalid signature file '%s': %s",
+                                                         filepath, error.c_str());
+        return {};
+    }
+
+    auto [tree_offset, tree_size] = std::move(res.value());
     if (auto expected = verity_tree_size_for_file(file_size); tree_size != expected) {
         error_exit("Verity tree size mismatch in signature file: %s [was %lld, expected %lld].\n",
                    signature_file.c_str(), (long long)tree_size, (long long)expected);
@@ -688,8 +712,9 @@ static std::pair<unique_fd, int64_t> open_signature(int64_t file_size, const cha
 
     int32_t data_block_count = numBytesToNumBlocks(file_size);
     int32_t leaf_nodes_count = (data_block_count + kHashesPerBlock - 1) / kHashesPerBlock;
-    D("Verity tree loaded: %s, tree size: %d (%d blocks, %d leafs)", signature_file.c_str(),
-      int(tree_size), int(numBytesToNumBlocks(tree_size)), int(leaf_nodes_count));
+    DLOG(INCREMENTAL) << android::base::StringPrintf(
+            "Verity tree loaded: %s, tree size: %d (%d blocks, %d leafs)", signature_file.c_str(),
+            int(tree_size), int(numBytesToNumBlocks(tree_size)), int(leaf_nodes_count));
 
     return {std::move(fd), tree_offset};
 }
@@ -697,9 +722,6 @@ static std::pair<unique_fd, int64_t> open_signature(int64_t file_size, const cha
 bool serve(int connection_fd, int output_fd, int argc, const char** argv) {
     auto connection_ufd = unique_fd(connection_fd);
     auto output_ufd = unique_fd(output_fd);
-    if (argc <= 0) {
-        error_exit("inc-server: must specify at least one file.");
-    }
 
     std::vector<File> files;
     files.reserve(argc);
